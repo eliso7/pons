@@ -1,0 +1,25 @@
+[package]
+name = "pons-icbc"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.93"
+description = "A pons-based bridge engine for the ICBC engine protocol (icbc-engine/0.1-draft)"
+license = "Apache-2.0"
+publish = false
+
+# Its own workspace, like `trainer/` and `web/`: the pons crate's build is untouched.
+[workspace]
+
+[[bin]]
+name = "pons-icbc"
+path = "src/main.rs"
+
+[dependencies]
+pons = { path = ".." }
+contract-bridge = { version = "0.1.4", features = ["rand"] }
+ddss = "0.2.0"
+rand = "0.10"
+serde_json = "1.0.100"
+
+[profile.release]
+debug = "line-tables-only"

@@ -1,0 +1,28 @@
+{
+  "manifest": "icbc-manifest/0.1-draft",
+  "protocol": ["icbc-engine/0.1-draft"],
+  "entry": {
+    "name": "pons",
+    "version": "0.13.0-dev+icbc.1",
+    "description": "pons (Apache-2.0, github.com/jdh8/pons) with an ICBC protocol adapter: pons's 2/1 game-forcing system for the bidding, Monte-Carlo double-dummy card play."
+  },
+  "championships": ["unrestricted"],
+  "programs": {
+    "main": { "command": ["bin/pons-icbc"], "env": { "DDSS_THREADS": "2" } }
+  },
+  "team": {
+    "N": { "program": "main" },
+    "E": { "program": "main" },
+    "S": { "program": "main" },
+    "W": { "program": "main" }
+  },
+  "resources": {
+    "cpuCores": 2,
+    "memoryMiB": 1024,
+    "diskMiB": 200,
+    "stateMiB": 0,
+    "decisionMs": { "typical": 300, "max": 3500 },
+    "learning": { "betweenBoardsMs": 0, "recapMs": 0 },
+    "notes": "No learning between boards or in recaps; no persistent state."
+  }
+}
