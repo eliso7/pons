@@ -16,6 +16,7 @@
 //! describes; unlike that module's playout, *both* sides play single-dummy
 //! here, because each engine only ever knows what its own seat may know.
 
+use crate::model::Pred;
 use contract_bridge::deck::fill_deals;
 use contract_bridge::hand::{Holding, Rank};
 use contract_bridge::{Builder, Card, Hand, Seat, Strain, Suit};
@@ -195,6 +196,46 @@ fn score_of(plays: &[Play], card: Card) -> u64 {
         .map_or(0, |p| u64::from(u8::from(p.score)))
 }
 
+/// What the engine believes of the hidden hands: pons's reading of the auction,
+/// overridden for a seat by a reading of its own calls ([`crate::model`])
+pub struct Beliefs {
+    pub inferences: Inferences,
+    /// Per seat (N E S W): the model's reading, replacing pons's for that seat
+    pub seats: [Option<Pred>; 4],
+}
+
+impl Beliefs {
+    /// pons's reading alone
+    pub const fn new(inferences: Inferences) -> Self {
+        Self {
+            inferences,
+            seats: [None, None, None, None],
+        }
+    }
+
+    /// Could `seat` hold `hand` (all 13 cards)? Unknown readings admit.
+    fn admits(&self, me: Seat, seat: Seat, hand: Hand) -> bool {
+        match &self.seats[ix(seat)] {
+            Some(p) => p.eval(hand) != Some(false),
+            None => self.inferences.admits(relative(me, seat), hand),
+        }
+    }
+
+    /// For auditing after the board: does pons's reading admit `hand` at `seat`,
+    /// and does the model's (if it has one)?
+    pub fn check(&self, me: Seat, seat: Seat, hand: Hand) -> (bool, Option<bool>) {
+        let pons = self.inferences.admits(relative(me, seat), hand);
+        let model = self.seats[ix(seat)]
+            .as_ref()
+            .map(|p| p.eval(hand) != Some(false));
+        (pons, model)
+    }
+
+    fn overridden(&self) -> bool {
+        self.seats.iter().any(Option::is_some)
+    }
+}
+
 /// Split `pool` between seats `a` and `b`, respecting show-outs (hard) and the
 /// auction reading (soft), `n` times
 #[allow(clippy::too_many_arguments)]
@@ -203,7 +244,7 @@ fn sample_two(
     pool: Hand,
     a: Seat,
     b: Seat,
-    inferences: &Inferences,
+    beliefs: &Beliefs,
     rng: &mut impl Rng,
     n: usize,
 ) -> Vec<(Hand, Hand)> {
@@ -225,15 +266,14 @@ fn sample_two(
         let ha = forced_a | drawn.iter().copied().collect();
         (ha, pool - ha)
     };
-    let (ra, rb) = (relative(view.me, a), relative(view.me, b));
     let mut out = Vec::with_capacity(n);
     for _ in 0..n.saturating_mul(40) {
         if out.len() == n {
             break;
         }
         let (ha, hb) = split(rng);
-        if inferences.admits(ra, ha | view.played[ix(a)])
-            && inferences.admits(rb, hb | view.played[ix(b)])
+        if beliefs.admits(view.me, a, ha | view.played[ix(a)])
+            && beliefs.admits(view.me, b, hb | view.played[ix(b)])
         {
             out.push((ha, hb));
         }
@@ -244,8 +284,28 @@ fn sample_two(
     out
 }
 
+/// Opening-lead layouts that every belief admits, by rejection from random deals
+fn lead_layouts(
+    me: Seat,
+    own: Hand,
+    beliefs: &Beliefs,
+    rng: &mut impl Rng,
+    n: usize,
+) -> Vec<contract_bridge::FullDeal> {
+    const TRIES: usize = 40_000;
+    let mut b = Builder::new();
+    b[me] = own;
+    let partial = b.build_partial().expect("one hand is a valid partial deal");
+    let others = [me.lho(), me.partner(), me.rho()];
+    fill_deals(rng, partial)
+        .take(TRIES)
+        .filter(|d| others.iter().all(|&s| beliefs.admits(me, s, d[s])))
+        .take(n)
+        .collect()
+}
+
 /// Sampled worlds: the remaining cards of every seat
-fn worlds(view: &View, inferences: &Inferences, rng: &mut impl Rng, n: usize) -> Vec<Builder> {
+fn worlds(view: &View, beliefs: &Beliefs, rng: &mut impl Rng, n: usize) -> Vec<Builder> {
     let hidden: Vec<Seat> = Seat::ALL
         .into_iter()
         .filter(|&s| view.known[ix(s)].is_none())
@@ -260,7 +320,21 @@ fn worlds(view: &View, inferences: &Inferences, rng: &mut impl Rng, n: usize) ->
         // The opening lead: only the leader's own hand is known.
         [_, _, _] => {
             let own = view.known[ix(view.me)].expect("own hand is known");
-            let (mut deals, _) = sample_layouts_with_stats(own, view.me, inferences, rng, n);
+            let mut deals = if beliefs.overridden() {
+                lead_layouts(view.me, own, beliefs, rng, n)
+            } else {
+                Vec::new()
+            };
+            if deals.len() < n {
+                let (more, _) = sample_layouts_with_stats(
+                    own,
+                    view.me,
+                    &beliefs.inferences,
+                    rng,
+                    n - deals.len(),
+                );
+                deals.extend(more);
+            }
             if deals.len() < n {
                 let mut b = Builder::new();
                 b[view.me] = own;
@@ -274,7 +348,7 @@ fn worlds(view: &View, inferences: &Inferences, rng: &mut impl Rng, n: usize) ->
             let known =
                 base[view.me] | base[view.me.partner()] | base[view.me.lho()] | base[view.me.rho()];
             let pool = Hand::ALL - view.seen() - known;
-            sample_two(view, pool, a, b, inferences, rng, n)
+            sample_two(view, pool, a, b, beliefs, rng, n)
                 .into_iter()
                 .map(|(ha, hb)| {
                     let mut w = base;
@@ -293,7 +367,7 @@ fn worlds(view: &View, inferences: &Inferences, rng: &mut impl Rng, n: usize) ->
 /// Returns the card and the number of worlds solved (0 when forced).
 pub fn choose(
     view: &View,
-    inferences: &Inferences,
+    beliefs: &Beliefs,
     rng: &mut impl Rng,
     n: usize,
     deadline: Option<Instant>,
@@ -311,7 +385,7 @@ pub fn choose(
     }
     let trick = CurrentTrick::from_slice(view.strain, view.leader, &view.trick)
         .expect("a tracked trick is valid");
-    let objectives: Vec<Objective> = worlds(view, inferences, rng, n.max(1))
+    let objectives: Vec<Objective> = worlds(view, beliefs, rng, n.max(1))
         .into_iter()
         .filter_map(|w| w.build_partial().ok())
         .filter_map(|deal| Board::try_new(deal, trick.clone()).ok())

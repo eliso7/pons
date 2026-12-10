@@ -17,6 +17,7 @@
 
 mod card;
 mod export;
+mod model;
 mod notation;
 mod play;
 
@@ -25,10 +26,11 @@ use contract_bridge::{AbsoluteVulnerability, Hand, Seat};
 use notation as nt;
 use pons::bidding::agreements::Agreements;
 use pons::bidding::context::relative;
-use pons::bidding::{Inferences, Partnership, Table};
+use pons::bidding::{Partnership, Table};
 use rand::SeedableRng;
 use rand::rngs::StdRng;
 use serde_json::{Value, json};
+use std::collections::VecDeque;
 use std::hash::{DefaultHasher, Hash, Hasher};
 use std::io::{BufRead, Write};
 use std::time::Instant;
@@ -48,8 +50,22 @@ struct Board {
     hand: Hand,
     auction: Vec<Call>,
     view: Option<play::View>,
-    /// pons's reading of the auction from our seat, computed once per board
-    inferences: Option<Inferences>,
+    /// What we believe of the hidden hands, computed once the auction ends
+    beliefs: Option<play::Beliefs>,
+    /// The model's readings of each opponent's calls so far (N E S W)
+    opponent_readings: [Vec<model::Pred>; 4],
+    /// Opponents' calls to ask the director about (Standard, cards we cannot read)
+    unasked: Vec<usize>,
+}
+
+/// How well the readings of the opponents' hands held, over the match
+#[derive(Default)]
+struct Tally {
+    /// (hands checked, true hand admitted, share of random hands admitted, summed)
+    pons: (u32, u32, f64),
+    /// pons's reading on the hands the model read too
+    pons_where: (u32, u32, f64),
+    model: (u32, u32, f64),
 }
 
 struct Engine {
@@ -60,6 +76,15 @@ struct Engine {
     /// Standard: our partnership's registered card, from `match.start`
     card: Option<card::Card>,
     board: Option<Board>,
+    /// What we know of the opponents' agreements, across the match
+    opponents: model::Opponents,
+    input: std::io::Lines<std::io::StdinLock<'static>>,
+    /// Messages read while waiting for an answer, handled next
+    pending: VecDeque<Value>,
+    requests: u32,
+    /// The last board's beliefs, checked against the hands in its `board.record`
+    audit: Option<(String, Seat, play::Beliefs)>,
+    tally: Tally,
     /// Mean solve time per world, for fitting the world count to the clock
     ms_per_world: f64,
     /// The same at the opening lead
@@ -104,6 +129,13 @@ impl Engine {
                 self.seat = m["seat"].as_str().and_then(nt::seat);
                 self.card = None;
                 if let Some(seat) = self.seat {
+                    let theirs = if matches!(seat, Seat::North | Seat::South) {
+                        "EW"
+                    } else {
+                        "NS"
+                    };
+                    let team = m["opponents"]["team"].as_str().unwrap_or("");
+                    self.opponents.start(team, &m["cards"][theirs]["card"]);
                     let side = if matches!(seat, Seat::North | Seat::South) {
                         "NS"
                     } else {
@@ -123,6 +155,7 @@ impl Engine {
             }
             "board.start" => self.board_start(m),
             "call.request" => {
+                self.ask_about_opponents();
                 let call = self.choose_call(m);
                 let mut reply = json!({"type": "call", "re": id, "call": call});
                 // Self-alerting (PROTOCOL.md §6.1): as the registered card requires.
@@ -131,12 +164,18 @@ impl Engine {
                 }
                 self.send(&reply);
             }
-            "auction.call" => {
-                if let (Some(b), Some(c)) = (&mut self.board, m["call"].as_str().and_then(nt::call))
-                {
-                    b.auction.push(c);
-                }
+            "auction.call" => self.auction_call(m),
+            "board.record" => {
+                self.check_beliefs(m);
+                let p = &self.partnership;
+                self.opponents.learn(m, |dealer, vul, calls, hand| {
+                    // After the call, its maker is the right-hand opponent of the player to act.
+                    let to_act = Seat::ALL[(dealer as usize + calls.len()) % 4];
+                    p.infer(relative(vul, to_act), calls)
+                        .admits(pons::bidding::Relative::Rho, hand)
+                });
             }
+            "match.end" => self.report(),
             "auction.end" => self.auction_end(m),
             "dummy" => {
                 if let (Some(view), Some(seat), Some(hand)) = (
@@ -160,7 +199,13 @@ impl Engine {
                     view.apply(seat, card);
                 }
             }
-            "board.end" => self.board = None,
+            "board.end" => {
+                if let (Some(b), Some(me)) = (self.board.take(), self.seat)
+                    && let Some(beliefs) = b.beliefs
+                {
+                    self.audit = Some((b.id, me, beliefs));
+                }
+            }
             // Standard only: partner's call as the registered card explains it.
             "explain.query" => {
                 let meaning = self.explain(m);
@@ -174,11 +219,141 @@ impl Engine {
                 return false;
             }
             "error" => log(&format!("director error: {m}")),
-            // board.record, match.end, compute.stop, explain.response, challenge.*,
+            // compute.stop, explain.response, challenge.*,
             // and any type a later draft adds: nothing to do (PROTOCOL.md §3 rule 4).
             _ => {}
         }
         true
+    }
+
+    /// Score the last board's readings of the opponents against their true hands
+    fn check_beliefs(&mut self, m: &Value) {
+        let Some((id, me, beliefs)) = self.audit.take() else {
+            return;
+        };
+        if m["board"] != id.as_str() {
+            return;
+        }
+        let mut rng = self.rng(&format!("audit:{id}"));
+        let random: Vec<Hand> = (0..400)
+            .map(|_| contract_bridge::deck::full_deal(&mut rng)[Seat::North])
+            .collect();
+        for seat in [me.lho(), me.rho()] {
+            let Some(truth) = nt::hand(&m["hands"][seat.letter().to_string()]) else {
+                continue;
+            };
+            let (pons, model) = beliefs.check(me, seat, truth);
+            let keep = |pick: fn((bool, Option<bool>)) -> bool| {
+                random
+                    .iter()
+                    .filter(|&&h| pick(beliefs.check(me, seat, h)))
+                    .count() as f64
+                    / random.len() as f64
+            };
+            let t = &mut self.tally;
+            t.pons.0 += 1;
+            t.pons.1 += u32::from(pons);
+            t.pons.2 += keep(|(p, _)| p);
+            if let Some(ok) = model {
+                t.pons_where.0 += 1;
+                t.pons_where.1 += u32::from(pons);
+                t.pons_where.2 += keep(|(p, _)| p);
+                t.model.0 += 1;
+                t.model.1 += u32::from(ok);
+                t.model.2 += keep(|(_, m)| m.unwrap_or(true));
+            }
+        }
+    }
+
+    /// Log how the readings of the opponents held
+    fn report(&self) {
+        let line = |name: &str, (n, ok, keep): (u32, u32, f64)| {
+            if n == 0 {
+                format!("{name}: no hands")
+            } else {
+                let n = f64::from(n);
+                format!(
+                    "{name}: true hand admitted {:.0}%, random hands kept {:.0}% ({n} hands)",
+                    100.0 * f64::from(ok) / n,
+                    100.0 * keep / n
+                )
+            }
+        };
+        log(&format!(
+            "opponents' hands: pons's reading, {}; where the model read them, pons's reading {} and the model's {}",
+            line("all", self.tally.pons),
+            line("", self.tally.pons_where),
+            line("", self.tally.model)
+        ));
+    }
+
+    fn is_opponent(&self, seat: Seat) -> bool {
+        self.seat
+            .is_some_and(|me| seat != me && seat != me.partner())
+    }
+
+    fn auction_call(&mut self, m: &Value) {
+        let (Some(call), Some(seat)) = (
+            m["call"].as_str().and_then(nt::call),
+            m["seat"].as_str().and_then(nt::seat),
+        ) else {
+            return;
+        };
+        let opponent = self.is_opponent(seat);
+        let Some(b) = &mut self.board else { return };
+        if opponent {
+            match self.opponents.reading(b.dealer, b.vul, &b.auction, call) {
+                Some(p) => b.opponent_readings[seat as usize].push(p),
+                None if self.opponents.ask && call != Call::Pass => b.unasked.push(b.auction.len()),
+                None => {}
+            }
+        }
+        b.auction.push(call);
+    }
+
+    /// Standard: ask the director what opponents' calls mean, where their card is
+    /// beyond our own matcher (a few per decision: each costs a fixed charge).
+    fn ask_about_opponents(&mut self) {
+        const PER_DECISION: usize = 3;
+        let Some(b) = &mut self.board else { return };
+        let asks: Vec<usize> = b
+            .unasked
+            .drain(..b.unasked.len().min(PER_DECISION))
+            .collect();
+        let board = b.id.clone();
+        for index in asks {
+            self.requests += 1;
+            let id = format!("e{}", self.requests);
+            self.send(&json!({"type": "explain.request", "id": id, "board": board, "ask": {"kind": "call", "index": index}}));
+            let Some(answer) = self.await_response(&id) else {
+                continue;
+            };
+            if answer["type"] != "explain.response" || answer["meaning"].is_null() {
+                continue;
+            }
+            let reading = model::envelope(&answer["meaning"], &self.opponents.defs);
+            if let Some(b) = &mut self.board {
+                let seat = Seat::ALL[(b.dealer as usize + index) % 4];
+                b.opponent_readings[seat as usize].push(reading);
+            }
+        }
+    }
+
+    /// Read until the response to request `id` (or an error about it); keep the rest for later
+    fn await_response(&mut self, id: &str) -> Option<Value> {
+        loop {
+            let m = read_message(&mut self.input)?;
+            if m["re"] == id {
+                return Some(m);
+            }
+            self.pending.push_back(m);
+        }
+    }
+
+    fn next_message(&mut self) -> Option<Value> {
+        self.pending
+            .pop_front()
+            .or_else(|| read_message(&mut self.input))
     }
 
     /// The disclosure our card requires for our next call, with the rule it comes from
@@ -222,7 +397,9 @@ impl Engine {
             hand,
             auction: Vec::new(),
             view: None,
-            inferences: None,
+            beliefs: None,
+            opponent_readings: Default::default(),
+            unasked: Vec::new(),
         });
     }
 
@@ -273,7 +450,28 @@ impl Engine {
             .find(|&k| Seat::ALL[(b.dealer as usize + k) % 4] == me)
             .unwrap_or(len);
         let vul: RelativeVulnerability = relative(b.vul, me);
-        b.inferences = Some(self.partnership.infer(vul, &b.auction[..cut]));
+        let mut beliefs = play::Beliefs::new(self.partnership.infer(vul, &b.auction[..cut]));
+        // Where the opponents' own agreements or history say something, that replaces
+        // pons's reading of them through its own system.
+        for (seat, readings) in b.opponent_readings.iter().enumerate() {
+            if !readings.is_empty() {
+                beliefs.seats[seat] = Some(model::Pred::All(readings.clone()));
+            }
+        }
+        let read: Vec<String> = Seat::ALL
+            .iter()
+            .filter(|&&s| !b.opponent_readings[s as usize].is_empty())
+            .map(|&s| format!("{} {}", s.letter(), b.opponent_readings[s as usize].len()))
+            .collect();
+        if !read.is_empty() {
+            log(&format!(
+                "board {}: opponents' calls read from their agreements or history: {} ({} situations learned)",
+                b.id,
+                read.join(", "),
+                self.opponents.situations()
+            ));
+        }
+        b.beliefs = Some(beliefs);
     }
 
     fn choose_card(&mut self, m: &Value) -> String {
@@ -299,7 +497,7 @@ impl Engine {
         let Some(b) = &self.board else {
             return fallback;
         };
-        let (Some(view), Some(inferences)) = (&b.view, &b.inferences) else {
+        let (Some(view), Some(beliefs)) = (&b.view, &b.beliefs) else {
             return fallback;
         };
         if m["seat"].as_str().and_then(nt::seat) != Some(view.mover()) {
@@ -326,7 +524,7 @@ impl Engine {
         let n = ((budget / estimate.max(0.1)) as usize).clamp(4, wanted.max(4));
         let started = Instant::now();
         let deadline = started + std::time::Duration::from_secs_f64(budget / 1000.0);
-        let (card, solved) = play::choose(view, inferences, &mut rng, n, Some(deadline));
+        let (card, solved) = play::choose(view, beliefs, &mut rng, n, Some(deadline));
         if solved > 0 {
             let per = started.elapsed().as_secs_f64() * 1000.0 / solved as f64;
             let e = if lead {
@@ -371,6 +569,21 @@ fn bid_out(partnership: &Partnership, n: usize, seed: &str) {
         let calls: Vec<String> = auction.iter().map(|&c| nt::call_str(c)).collect();
         let line = json!({"board": k + 1, "dealer": dealer.letter().to_string(), "vul": vul_name, "hands": hands, "calls": calls});
         let _ = writeln!(out, "{line}");
+    }
+}
+
+/// The next message on stdin (`None` at the end); unparseable lines are logged and skipped
+fn read_message(input: &mut impl Iterator<Item = std::io::Result<String>>) -> Option<Value> {
+    loop {
+        let line = input.next()?.ok()?;
+        let line = line.trim_end_matches('\r');
+        if line.is_empty() {
+            continue;
+        }
+        match serde_json::from_str::<Value>(line) {
+            Ok(m) => return Some(m),
+            Err(e) => log(&format!("unparseable line: {e}")),
+        }
     }
 }
 
@@ -433,23 +646,19 @@ fn main() {
         seat: None,
         card: None,
         board: None,
+        opponents: model::Opponents::default(),
+        input: std::io::stdin().lock().lines(),
+        pending: VecDeque::new(),
+        requests: 0,
+        audit: None,
+        tally: Tally::default(),
         ms_per_world: 20.0,
         ms_per_lead_world: 100.0,
         out: std::io::stdout(),
     };
-    for line in std::io::stdin().lock().lines() {
-        let Ok(line) = line else { break };
-        let line = line.trim_end_matches('\r');
-        if line.is_empty() {
-            continue;
-        }
-        match serde_json::from_str::<Value>(line) {
-            Ok(m) => {
-                if !engine.handle(&m) {
-                    break;
-                }
-            }
-            Err(e) => log(&format!("unparseable line: {e}")),
+    while let Some(m) = engine.next_message() {
+        if !engine.handle(&m) {
+            break;
         }
     }
 }

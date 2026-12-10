@@ -16,6 +16,7 @@ stderr. It handles every message of the protocol:
 |---|---|
 | `call.request` | pons's bidding system decides the call: by default `american()`, the 2/1 game-forcing system. `--system basic\|advanced\|bws\|strawberry` selects another. |
 | `play.request` | Monte-Carlo double-dummy from the engine's own seat ([`src/play.rs`](src/play.rs)). It samples hidden layouts consistent with the cards played, the show-outs and pons's reading of the auction, solves each one with DDS (`Target::Legal`), and plays the card that reaches its side's target in the most worlds. That target is the contract for declarer and the setting trick for the defenders. Ties go to mean tricks. Declarer also plays dummy's cards. |
+| reading the opponents | See [below](#reading-the-opponents). Their calls are read from their registered card where they have one, and from their own past hands where pons has been misreading them. |
 | clocks | The number of worlds (`--worlds-lead`, default 48; `--worlds-play`, default 32) is cut to fit a third of `decisionMs` and a fair share of `boardMs`. It is calibrated on the measured solve time per world. |
 | `compute.window`, `checkpoint`, `shutdown` | Answered at once. The engine does not learn between boards and keeps no state. |
 | `call` disclosures (Standard) | The engine alerts or announces exactly where its registered card says so, naming the card rule ([`src/card.rs`](src/card.rs)). |
@@ -54,12 +55,41 @@ boards, 18 of 1,800 explained calls broke the card. Those are pons bidding outsi
 reading, for example 1♠–1NT with 18 HCP. The director does not police hands at the table, but
 reviewers can see these cases.
 
+## Reading the opponents
+
+pons reads every call through its own system. Against opponents who play something else, that
+reading of their hands is wrong, and the card play samples the wrong layouts. The opponent model
+([`src/model.rs`](src/model.rs)) reads the opponents' calls from what is known of *their*
+agreements. Where it has a reading of an opponent's calls, that reading replaces pons's own for
+that player when hidden hands are sampled.
+
+- **Their card (Standard).** `match.start` carries the opponents' registered card. Each of their
+  calls is read as the card's meaning: any hand type's promise without its denials. If the card
+  uses BDL that this engine's matcher does not read, the engine asks the director instead
+  (`explain.request`, at most 3 per decision, during its own turn to call). BDL predicates are
+  evaluated in three-valued logic. Anything not evaluated (losers, keycards, unresolved
+  variables) is unknown, and an unknown result never rejects a hand.
+- **Their past hands (both championships).** `board.record` shows every hand, so each call the
+  opponents made in either room is remembered: the caller's HCP, suit lengths, and whether pons's
+  own reading of that call admitted the hand. Where pons has been wrong about most of the hands
+  in a situation (2 sightings of the exact auction, or 4 of the coarse situation), a later call
+  there is read as a hand like those: HCP widened by 2 or 3, and only the long suits and
+  shortnesses that every sighting shared. Elsewhere pons's reading stands.
+
+The engine checks itself. After each board it scores its readings against the true hands and
+logs a summary at `match.end`: how often each reading admitted the real hand, and how many random
+hands it kept. On 16 Standard boards against the sample Acol card engine (weak notrump), the
+model read 5 to 9 opponent hands per instance. It admitted the true hand every time and kept
+about 20% of random hands. On the same hands, pons's own reading admitted the true hand 22–40%
+of the time. Against the other pons system (Strawberry), pons already reads the calls well (85%
+or more), so the learned reading never took over in 24 boards. The card reading there is about
+as good as pons's own.
+
 ## Limits
 
-- **Opponents are read through the engine's own system.** In both championships, the engine
-  reads the opponents' calls as if they played its own system, even when their card is in
-  `match.start`. Against a different system, its inferences are therefore approximate.
-- **The engine never asks for explanations.** It answers them but does not request any.
+- **The bidding still reads the opponents through pons's own system.** The model informs the
+  card play only. pons's bidding engine takes the opponents' system as a pons system, so it
+  cannot use their card.
 - **The defenders do not signal.** Each seat plays its own single-dummy view, and there are no
   carding agreements yet.
 - **Slow opening leads.** Solving stops at a deadline set from the clock. A single double-dummy
