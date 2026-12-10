@@ -10,10 +10,15 @@
 //!
 //! ```text
 //! pons-icbc [--system american|basic|advanced|bws|strawberry]
-//!           [--worlds-lead N] [--worlds-play N] [--seed S]
+//!           [--worlds-lead N] [--worlds-play N] [--seed S] [--readings FILE]
 //! pons-icbc [--system …] --bid-out N [--seed S]          # a self-play corpus
 //! pons-icbc [--system …] --export-bdl CORPUS [--max-rules N] [--max-bytes N]
 //! ```
+//!
+//! `--readings FILE` appends, after each board, one JSON line per opponent: how
+//! each of their calls was read (pons's own system, their card, the director's
+//! explanation or what they held before), the hands each reading allowed, and the
+//! hand they held. It is for demonstrations; nothing in it reaches the director.
 
 mod card;
 mod export;
@@ -56,6 +61,18 @@ struct Board {
     opponent_readings: [Vec<model::Pred>; 4],
     /// Opponents' calls to ask the director about (Standard, cards we cannot read)
     unasked: Vec<usize>,
+    /// How each opponent call was read: (index in the auction, seat, source)
+    sources: Vec<(usize, Seat, model::Source)>,
+}
+
+/// The last board's beliefs, kept to be checked against its `board.record`
+struct Audit {
+    board: String,
+    me: Seat,
+    hand: Hand,
+    auction: Vec<Call>,
+    beliefs: play::Beliefs,
+    sources: Vec<(usize, Seat, model::Source)>,
 }
 
 /// How well the readings of the opponents' hands held, over the match
@@ -83,7 +100,11 @@ struct Engine {
     pending: VecDeque<Value>,
     requests: u32,
     /// The last board's beliefs, checked against the hands in its `board.record`
-    audit: Option<(String, Seat, play::Beliefs)>,
+    audit: Option<Audit>,
+    /// `--readings`: where to append the readings of each board
+    readings: Option<std::fs::File>,
+    /// Our room, from `match.start`
+    room: String,
     tally: Tally,
     /// Mean solve time per world, for fitting the world count to the clock
     ms_per_world: f64,
@@ -127,6 +148,7 @@ impl Engine {
             }
             "match.start" => {
                 self.seat = m["seat"].as_str().and_then(nt::seat);
+                self.room = m["room"].as_str().unwrap_or("").to_owned();
                 self.card = None;
                 if let Some(seat) = self.seat {
                     let theirs = if matches!(seat, Seat::North | Seat::South) {
@@ -203,7 +225,14 @@ impl Engine {
                 if let (Some(b), Some(me)) = (self.board.take(), self.seat)
                     && let Some(beliefs) = b.beliefs
                 {
-                    self.audit = Some((b.id, me, beliefs));
+                    self.audit = Some(Audit {
+                        board: b.id,
+                        me,
+                        hand: b.hand,
+                        auction: b.auction,
+                        beliefs,
+                        sources: b.sources,
+                    });
                 }
             }
             // Standard only: partner's call as the registered card explains it.
@@ -227,40 +256,84 @@ impl Engine {
     }
 
     /// Score the last board's readings of the opponents against their true hands
+    /// (and with `--readings`, write them out)
     fn check_beliefs(&mut self, m: &Value) {
-        let Some((id, me, beliefs)) = self.audit.take() else {
+        use rand::seq::SliceRandom;
+        let Some(a) = self.audit.take() else {
             return;
         };
-        if m["board"] != id.as_str() {
+        if m["board"] != a.board.as_str() {
             return;
         }
-        let mut rng = self.rng(&format!("audit:{id}"));
-        let random: Vec<Hand> = (0..400)
-            .map(|_| contract_bridge::deck::full_deal(&mut rng)[Seat::North])
+        let mut rng = self.rng(&format!("audit:{}", a.board));
+        // Hands an opponent could hold, as far as our own cards tell
+        let mut pool: Vec<contract_bridge::Card> = (Hand::ALL - a.hand).into_iter().collect();
+        let draws = if self.readings.is_some() { 6000 } else { 400 };
+        let random: Vec<Hand> = (0..draws)
+            .map(|_| {
+                pool.partial_shuffle(&mut rng, 13)
+                    .0
+                    .iter()
+                    .copied()
+                    .collect()
+            })
             .collect();
-        for seat in [me.lho(), me.rho()] {
+        for seat in [a.me.lho(), a.me.rho()] {
             let Some(truth) = nt::hand(&m["hands"][seat.letter().to_string()]) else {
                 continue;
             };
+            let (me, beliefs) = (a.me, &a.beliefs);
             let (pons, model) = beliefs.check(me, seat, truth);
-            let keep = |pick: fn((bool, Option<bool>)) -> bool| {
-                random
-                    .iter()
-                    .filter(|&&h| pick(beliefs.check(me, seat, h)))
-                    .count() as f64
-                    / random.len() as f64
+            let checked: Vec<(bool, Option<bool>)> =
+                random.iter().map(|&h| beliefs.check(me, seat, h)).collect();
+            let share = |pick: fn(&(bool, Option<bool>)) -> bool| {
+                checked.iter().filter(|c| pick(c)).count() as f64 / checked.len() as f64
             };
             let t = &mut self.tally;
             t.pons.0 += 1;
             t.pons.1 += u32::from(pons);
-            t.pons.2 += keep(|(p, _)| p);
+            t.pons.2 += share(|c| c.0);
             if let Some(ok) = model {
                 t.pons_where.0 += 1;
                 t.pons_where.1 += u32::from(pons);
-                t.pons_where.2 += keep(|(p, _)| p);
+                t.pons_where.2 += share(|c| c.0);
                 t.model.0 += 1;
                 t.model.1 += u32::from(ok);
-                t.model.2 += keep(|(_, m)| m.unwrap_or(true));
+                t.model.2 += share(|c| c.1.unwrap_or(true));
+            }
+            if let Some(file) = &mut self.readings {
+                let allowed = |pick: fn(&(bool, Option<bool>)) -> bool| -> Vec<Hand> {
+                    random
+                        .iter()
+                        .zip(&checked)
+                        .filter(|(_, c)| pick(c))
+                        .map(|(&h, _)| h)
+                        .collect()
+                };
+                let calls: Vec<Value> = a
+                    .sources
+                    .iter()
+                    .filter(|(_, s, _)| *s == seat)
+                    .map(|&(i, _, src)| {
+                        json!({"index": i, "call": nt::call_str(a.auction[i]), "source": src.as_str()})
+                    })
+                    .collect();
+                let line = json!({
+                    "board": a.board,
+                    "room": self.room,
+                    "reader": me.letter().to_string(),
+                    "seat": seat.letter().to_string(),
+                    "calls": calls,
+                    "pons": spread(&allowed(|c| c.0), share(|c| c.0)),
+                    "used": model.map(|_| spread(&allowed(|c| c.1.unwrap_or(true)), share(|c| c.1.unwrap_or(true)))),
+                    "held": spread(&[truth], 1.0),
+                    "ponsAdmits": pons,
+                    "usedAdmits": model.unwrap_or(pons),
+                });
+                // One write per line: the four seats of a team share the file.
+                if let Err(e) = file.write_all(format!("{line}\n").as_bytes()) {
+                    log(&format!("--readings: {e}"));
+                }
             }
         }
     }
@@ -302,11 +375,19 @@ impl Engine {
         let opponent = self.is_opponent(seat);
         let Some(b) = &mut self.board else { return };
         if opponent {
-            match self.opponents.reading(b.dealer, b.vul, &b.auction, call) {
-                Some(p) => b.opponent_readings[seat as usize].push(p),
-                None if self.opponents.ask && call != Call::Pass => b.unasked.push(b.auction.len()),
-                None => {}
-            }
+            let source = match self.opponents.reading(b.dealer, b.vul, &b.auction, call) {
+                Some((p, source)) => {
+                    b.opponent_readings[seat as usize].push(p);
+                    source
+                }
+                None => {
+                    if self.opponents.ask && call != Call::Pass {
+                        b.unasked.push(b.auction.len());
+                    }
+                    model::Source::Pons
+                }
+            };
+            b.sources.push((b.auction.len(), seat, source));
         }
         b.auction.push(call);
     }
@@ -335,6 +416,9 @@ impl Engine {
             if let Some(b) = &mut self.board {
                 let seat = Seat::ALL[(b.dealer as usize + index) % 4];
                 b.opponent_readings[seat as usize].push(reading);
+                for s in b.sources.iter_mut().filter(|s| s.0 == index) {
+                    s.2 = model::Source::Asked;
+                }
             }
         }
     }
@@ -400,6 +484,7 @@ impl Engine {
             beliefs: None,
             opponent_readings: Default::default(),
             unasked: Vec::new(),
+            sources: Vec::new(),
         });
     }
 
@@ -543,6 +628,30 @@ impl Engine {
     }
 }
 
+/// The hands a reading allowed, in brief: the share of possible hands it kept and,
+/// among those, the middle 90% of HCP and of each suit's length (♠ ♥ ♦ ♣)
+fn spread(hands: &[Hand], share: f64) -> Value {
+    if hands.is_empty() {
+        return json!({"share": share});
+    }
+    let range = |mut v: Vec<i64>| {
+        v.sort_unstable();
+        let at = |q: f64| v[((v.len() - 1) as f64 * q).round() as usize];
+        json!([at(0.05), at(0.95)])
+    };
+    let hcp = |h: &Hand| model::Term::Hcp(None).eval(*h).unwrap_or(0);
+    let len: serde_json::Map<String, Value> = contract_bridge::Suit::DESC
+        .iter()
+        .map(|&s| {
+            (
+                nt::suit_char(s).to_string(),
+                range(hands.iter().map(|h| h[s].len() as i64).collect()),
+            )
+        })
+        .collect();
+    json!({"share": (share * 1000.0).round() / 1000.0, "hcp": range(hands.iter().map(hcp).collect()), "len": len})
+}
+
 /// `--bid-out N`: bid `N` random boards with the selected system at all four
 /// seats and print each as one JSON line (`{"board","dealer","vul","hands","calls"}`),
 /// for checking a convention card against what the engine actually bids.
@@ -639,6 +748,16 @@ fn main() {
         bid_out(&partnership, n, &config.seed);
         return;
     }
+    let readings = arg(&args, "--readings").map(|path| {
+        std::fs::OpenOptions::new()
+            .create(true)
+            .append(true)
+            .open(&path)
+            .unwrap_or_else(|e| {
+                log(&format!("{path}: {e}"));
+                std::process::exit(2);
+            })
+    });
     let mut engine = Engine {
         config,
         partnership,
@@ -651,6 +770,8 @@ fn main() {
         pending: VecDeque::new(),
         requests: 0,
         audit: None,
+        readings,
+        room: String::new(),
         tally: Tally::default(),
         ms_per_world: 20.0,
         ms_per_lead_world: 100.0,

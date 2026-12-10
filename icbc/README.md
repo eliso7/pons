@@ -85,6 +85,13 @@ of the time. Against the other pons system (Strawberry), pons already reads the 
 or more), so the learned reading never took over in 24 boards. The card reading there is about
 as good as pons's own.
 
+`--readings FILE` writes this out for demonstrations. After each board, each seat appends one
+JSON line per opponent: how each of their calls was read (`pons`, `card`, `asked` or
+`learned`), the spread of hands that pons's own reading and the reading used allowed (the share
+of the possible hands kept, and the middle 90% of HCP and suit lengths), the hand held, and
+whether each reading allowed it. The four seats of a team can share one file. Nothing in it
+reaches the director. The ICBC demo shows it under each board.
+
 ## Limits
 
 - **The bidding still reads the opponents through pons's own system.** The model informs the

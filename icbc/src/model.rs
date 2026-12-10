@@ -427,7 +427,7 @@ fn controls_of(h: Hand, s: Suit) -> i64 {
 }
 
 impl Term {
-    fn eval(&self, h: Hand) -> Option<i64> {
+    pub fn eval(&self, h: Hand) -> Option<i64> {
         let all = |f: &dyn Fn(Suit) -> i64| SUITS.into_iter().map(f).sum::<i64>();
         let len = |s: Suit| h[s].len() as i64;
         Some(match self {
@@ -679,6 +679,30 @@ fn keys(dealer: Seat, before: &[Call], call: Call) -> (String, String) {
     (exact, coarse)
 }
 
+/// Where the reading of an opponent's call came from
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Source {
+    /// pons's reading through its own system
+    Pons,
+    /// Their registered card, read by this engine
+    Card,
+    /// Their card, as the director explained it (`explain.request`)
+    Asked,
+    /// What they held for such calls on earlier boards
+    Learned,
+}
+
+impl Source {
+    pub const fn as_str(self) -> &'static str {
+        match self {
+            Self::Pons => "pons",
+            Self::Card => "card",
+            Self::Asked => "asked",
+            Self::Learned => "learned",
+        }
+    }
+}
+
 /// What the engine knows of the opponents' agreements, across the match
 #[derive(Default)]
 pub struct Opponents {
@@ -718,23 +742,25 @@ impl Opponents {
         vul: AbsoluteVulnerability,
         before: &[Call],
         call: Call,
-    ) -> Option<Pred> {
+    ) -> Option<(Pred, Source)> {
         if let Some(m) = self
             .card
             .as_ref()
             .and_then(|c| c.meaning(dealer, vul, before, call))
         {
-            return Some(envelope(m.meaning, &self.defs));
+            return Some((envelope(m.meaning, &self.defs), Source::Card));
         }
         let (exact, coarse) = keys(dealer, before, call);
         // Only where pons reads these opponents wrongly: elsewhere its reading is kept.
-        if let Some(s) = self.seen.get(&exact).filter(|s| s.n >= EXACT) {
-            return s.misread(EXACT).then(|| s.pred());
-        }
-        self.seen
-            .get(&coarse)
-            .filter(|s| s.misread(COARSE))
-            .map(Seen::pred)
+        let learned = if let Some(s) = self.seen.get(&exact).filter(|s| s.n >= EXACT) {
+            s.misread(EXACT).then(|| s.pred())
+        } else {
+            self.seen
+                .get(&coarse)
+                .filter(|s| s.misread(COARSE))
+                .map(Seen::pred)
+        };
+        learned.map(|p| (p, Source::Learned))
     }
 
     /// Learn from a `board.record`: every call the opponents made, at every table.

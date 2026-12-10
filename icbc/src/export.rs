@@ -84,7 +84,7 @@ fn realise(key: &Key) -> Option<Vec<Call>> {
 /// The absolute vulnerability that makes the caller at `index` (dealer North)
 /// vulnerable as `we` and its opponents as `they`
 fn absolute(index: usize, we: bool, they: bool) -> AbsoluteVulnerability {
-    let ns_caller = index % 2 == 0;
+    let ns_caller = index.is_multiple_of(2);
     let (ns, ew) = if ns_caller { (we, they) } else { (they, we) };
     match (ns, ew) {
         (false, false) => AbsoluteVulnerability::NONE,

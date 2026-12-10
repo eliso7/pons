@@ -136,7 +136,7 @@ fn the_opponents_are_learned_from_the_record() {
     assert!(after_2s(&o).is_none());
     o.learn(&record, |_, _, _, _| false);
     // E's 2♠ over 1NT, at the same position: read as a hand like E's, faintly.
-    let read = o
+    let (read, source) = o
         .reading(
             Seat::North,
             AbsoluteVulnerability::NONE,
@@ -144,6 +144,7 @@ fn the_opponents_are_learned_from_the_record() {
             nt::call("2S").unwrap(),
         )
         .expect("seen twice");
+    assert_eq!(source, Source::Learned);
     assert_eq!(read.eval(hand("KQJ98.AK4.A4.432")), Some(true));
     // E held five spades: four or more are required, and 11 to 17 HCP.
     assert_eq!(read.eval(hand("K9.AK4.A432.5432")), Some(false));

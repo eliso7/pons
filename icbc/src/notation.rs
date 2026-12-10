@@ -56,7 +56,7 @@ fn suit(c: char) -> Option<Suit> {
     })
 }
 
-const fn suit_char(s: Suit) -> char {
+pub const fn suit_char(s: Suit) -> char {
     match s {
         Suit::Spades => 'S',
         Suit::Hearts => 'H',
