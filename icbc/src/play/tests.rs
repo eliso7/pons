@@ -55,6 +55,6 @@ fn a_cashing_lead_is_found() {
         .bind()
         .infer(contract_bridge::auction::RelativeVulnerability::NONE, &[]);
     let mut rng = StdRng::seed_from_u64(1);
-    let (card, _) = choose(&v, &inferences, &mut rng, 4);
+    let (card, _) = choose(&v, &inferences, &mut rng, 4, None);
     assert_eq!(card.suit, Suit::Spades);
 }

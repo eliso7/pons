@@ -128,7 +128,6 @@ pub fn hand(v: &Value) -> Option<Hand> {
     Some(h)
 }
 
-#[cfg(test)]
 pub fn hand_value(h: Hand) -> Value {
     let mut m = serde_json::Map::new();
     for s in Suit::DESC {

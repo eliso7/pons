@@ -23,6 +23,7 @@ use ddss::{Board, CurrentTrick, FoundPlays, Objective, Play, Target};
 use pons::bidding::{Inferences, Relative, sample_layouts_with_stats};
 use rand::Rng;
 use rand::seq::SliceRandom;
+use std::time::Instant;
 
 /// Everything one engine knows about the play so far
 #[derive(Clone, Debug)]
@@ -45,6 +46,10 @@ pub struct View {
     pub declarer_tricks: u8,
     pub defence_tricks: u8,
 }
+
+/// Worlds in the first solver call, and at most in any: the granularity of the deadline
+const FIRST_CHUNK: usize = 2;
+const MAX_CHUNK: usize = 8;
 
 const fn ix(s: Seat) -> usize {
     s as usize
@@ -286,7 +291,13 @@ fn worlds(view: &View, inferences: &Inferences, rng: &mut impl Rng, n: usize) ->
 /// Choose the card for the seat to move (own hand, or dummy when declarer)
 ///
 /// Returns the card and the number of worlds solved (0 when forced).
-pub fn choose(view: &View, inferences: &Inferences, rng: &mut impl Rng, n: usize) -> (Card, usize) {
+pub fn choose(
+    view: &View,
+    inferences: &Inferences,
+    rng: &mut impl Rng,
+    n: usize,
+    deadline: Option<Instant>,
+) -> (Card, usize) {
     let mover = view.mover();
     let hand = view.known[ix(mover)].expect("the engine plays only known hands");
     let led = view.trick.first().map(|c| c.suit);
@@ -312,7 +323,30 @@ pub fn choose(view: &View, inferences: &Inferences, rng: &mut impl Rng, n: usize
     if objectives.is_empty() {
         return (*candidates.last().expect("a hand to play from"), 0);
     }
-    let solved: Vec<FoundPlays> = pons::dd::solver().solve_boards(&objectives);
+    // Solve in chunks, so that the deadline holds: one world of an opening lead can
+    // cost from a tenth of a second to a second. Chunks grow only while they are
+    // cheap, and another is started only if it should end before the deadline.
+    let started = Instant::now();
+    let mut solved: Vec<FoundPlays> = Vec::with_capacity(objectives.len());
+    let mut chunk = FIRST_CHUNK;
+    while solved.len() < objectives.len() {
+        let end = (solved.len() + chunk).min(objectives.len());
+        let t = Instant::now();
+        solved.extend(pons::dd::solver().solve_boards(&objectives[solved.len()..end]));
+        let Some(deadline) = deadline else { continue };
+        let took = t.elapsed();
+        let budget = deadline.saturating_duration_since(started);
+        let next = if took < budget / 10 {
+            (chunk * 2).min(MAX_CHUNK)
+        } else {
+            FIRST_CHUNK
+        };
+        let expected = took.mul_f64(1.5 * next as f64 / chunk as f64);
+        if Instant::now() + expected >= deadline {
+            break;
+        }
+        chunk = next;
+    }
 
     let declaring = mover == view.declarer || mover == view.declarer.partner();
     let (won, need) = if declaring {
@@ -334,7 +368,7 @@ pub fn choose(view: &View, inferences: &Inferences, rng: &mut impl Rng, n: usize
             best = (card, tally);
         }
     }
-    (best.0, objectives.len())
+    (best.0, solved.len())
 }
 
 #[cfg(test)]
